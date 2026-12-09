@@ -1,7 +1,17 @@
-//! Two-stage Tier 1 cache (exact string match + cosine semantic similarity).
+//! cache.rs -- Short-Term Smart Memory (Tier 1A & Tier 1B Cache)
 //!
-//! Stores sanitized prompt strings alongside their L2-normalized 384-d embeddings,
-//! cached responses, and expiration timestamps inside a lock-striped `DashMap`.
+//! What it does: Remembers answers in RAM for a configured TTL (5 minutes by
+//! default). First it checks for an exact match (Tier 1A: word-for-word
+//! identical). If that misses, it checks semantic similarity (Tier 1B: comparing
+//! the mathematical meaning of the sentence so "Reset password" and "Change my
+//! password" match).
+//!
+//! Why it matters: Repeated or reworded questions are answered in sub-millisecond
+//! to ~15 ms without paying for a cloud AI call.
+//!
+//! Mechanics: Stores sanitized prompt strings alongside L2-normalized 384-d
+//! embeddings, cached responses, and expiration timestamps inside a lock-striped
+//! `DashMap` with capacity eviction.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};

@@ -1,9 +1,17 @@
-//! Local ONNX Runtime embedding engine for quantized `all-MiniLM-L6-v2`.
+//! inference.rs -- The Built-In Mini-Brain (Local ONNX Engine)
 //!
-//! Unlike a `Mutex`-wrapped session, `InferenceEngine` directly owns both the
-//! `ort::Session` and `tokenizers::Tokenizer` and runs exclusively inside the
-//! dynamic micro-batcher's `spawn_blocking` worker. That eliminates lock
-//! contention and amortizes FFI overhead across `[batch_size, seq_len]` batches.
+//! What it does: Loads the quantized `all-MiniLM-L6-v2` AI model using ONNX
+//! Runtime on the CPU. It chops sentences into tokens (word pieces), runs
+//! neural network math on batched tensors, and outputs an embedding (a unit
+//! vector of 384 floats representing the sentence's meaning).
+//!
+//! Why it matters: Gives Contexon the ability to understand sentence meaning
+//! locally in ~15 ms with zero external network calls.
+//!
+//! Mechanics: `InferenceEngine` directly owns both `ort::Session` and
+//! `tokenizers::Tokenizer` (no Mutex) and runs exclusively inside the dynamic
+//! micro-batcher's `spawn_blocking` worker to amortize FFI overhead across
+//! `[batch_size, seq_len]` batches.
 
 use ort::session::{builder::GraphOptimizationLevel, Session};
 use ort::value::Tensor;

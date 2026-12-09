@@ -1,9 +1,17 @@
-//! Singleflight in-flight request coalescing for identical concurrent prompts.
+//! coalesce.rs -- The Duplicate Merger (Singleflight Coalescer)
 //!
-//! When multiple requests arrive simultaneously for the same normalized text
-//! before an embedding is cached, only the first request ("leader") enters the
-//! `DynamicBatcher`. All concurrent duplicates ("followers") subscribe to a
-//! `tokio::sync::broadcast` channel and receive the leader's computed embedding.
+//! What it does: If 20 users ask the exact same question at the exact same
+//! millisecond, it lets only 1 leader request do the actual work and makes the
+//! other 19 wait on a broadcast channel (a loudspeaker sharing one result with
+//! everyone listening). It also uses an RAII Drop guard for automatic cleanup
+//! if the leader cancels or crashes.
+//!
+//! Why it matters: Prevents a "thundering herd" where 20 identical concurrent
+//! requests waste 20x the CPU power.
+//!
+//! Mechanics: Uses a scoped `DashMap::entry` check so the shard lock is always
+//! dropped before awaiting, and removes the in-flight key via `InFlightGuard`
+//! before calling `tx.send()` so late arrivals never subscribe to a dead channel.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;

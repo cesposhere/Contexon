@@ -1,8 +1,17 @@
-//! Per-tenant token bucket rate limiter keyed by `X-API-Key`.
+//! budget.rs -- The Credit Jar (Per-Tenant Rate Limiter)
 //!
-//! Uses a `DashMap<String, Mutex<BucketState>>` so each tenant's bucket refills
-//! continuously based on elapsed wall-clock time without a global lock or
-//! background refill timer task.
+//! What it does: Tracks each user's API key (`X-API-Key`) in a `DashMap`
+//! (a thread-safe lock-striped lookup table) and gives each tenant a refillable
+//! jar of 500 credits (100 credits refilled per second). Longer prompts cost
+//! more credits (`(bytes / 4).max(1)`).
+//!
+//! Why it matters: If one tenant spams the server, their jar empties and they
+//! are shed at the edge with `HTTP 429` (Too Many Requests) + `Retry-After`,
+//! while other tenants keep operating normally.
+//!
+//! Mechanics: Each tenant bucket refills lazily based on elapsed wall-clock
+//! time inside a per-tenant `Mutex<BucketState>`, avoiding any global lock or
+//! background timer task.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;

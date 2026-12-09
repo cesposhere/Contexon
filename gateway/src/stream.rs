@@ -1,9 +1,12 @@
-//! Server-Sent Events (SSE) streaming endpoint with RAII disconnect cancellation.
+//! stream.rs -- Live Word-by-Word Typing (SSE Streaming)
 //!
-//! Exposes `POST /v1/infer/stream`. Because Axum polls the response `Stream`
-//! only while the client TCP socket remains open, an early client disconnect
-//! drops the `unfold` future, immediately cancelling any awaited upstream HTTP
-//! request and triggering `StreamCancelGuard::drop` to record the cancellation.
+//! What it does: Powers `POST /v1/infer/stream`, sending the response back
+//! token-by-token over Server-Sent Events (SSE). If the client closes their
+//! connection mid-stream, Axum drops the `unfold` stream future, cancelling any
+//! awaited upstream request and firing `StreamCancelGuard::drop`.
+//!
+//! Why it matters: Delivers streaming responses to clients and stops wasting
+//! upstream compute/metrics when disconnected clients leave early.
 
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicU64, Ordering};

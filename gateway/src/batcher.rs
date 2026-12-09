@@ -1,10 +1,19 @@
-//! Dynamic micro-batcher for concurrent ONNX embedding requests.
+//! batcher.rs -- The Elevator (Dynamic Micro-Batcher)
 //!
-//! Incoming embedding requests enter a bounded MPSC queue. A background Tokio
-//! coordinator task pulls the first item, waits up to `batch_window_ms` (or
-//! until `max_batch_size` is reached) to coalesce concurrent arrivals into a
-//! single rectangular batch, runs `InferenceEngine::embed_batch` on a blocking
-//! OS thread, and fans results back out over per-request `oneshot` channels.
+//! What it does: Instead of running the local AI model 16 separate times for 16
+//! users, it collects incoming requests in a bounded queue (capped at 256) for
+//! up to 8 ms or 16 requests, packs them together, and sends them to
+//! `inference.rs` as a single group.
+//!
+//! Why it matters: CPUs execute matrix math much faster on a batch of sentences
+//! at once than one by one -- this alone lifted Rust throughput by ~10x.
+//!
+//! Mechanics: Incoming embedding requests enter a bounded MPSC queue. A
+//! background Tokio coordinator task pulls the first item, waits up to
+//! `batch_window_ms` (or until `max_batch_size` is reached) to coalesce
+//! concurrent arrivals into a single rectangular batch, runs
+//! `InferenceEngine::embed_batch` on a blocking OS thread, and fans results
+//! back out over per-request `oneshot` channels.
 
 use std::time::Duration;
 

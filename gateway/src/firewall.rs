@@ -1,8 +1,13 @@
-//! Edge security firewall for prompt-injection blocking and PII/secret redaction.
+//! firewall.rs -- The Security Guard (Edge Firewall)
 //!
-//! Runs synchronously on every incoming request before cache lookup or ONNX inference:
-//! 1. Multi-pattern Aho-Corasick automaton scans for prompt-injection signatures in O(n).
-//! 2. Pre-compiled regexes scrub email addresses, API keys, and payment card numbers.
+//! What it does: Runs two checks on every incoming message before caching or AI:
+//! - Aho-Corasick scanner (high-speed multi-pattern DFA): Blocks jailbreak and
+//!   prompt-injection attempts like "ignore previous instructions" with HTTP 403.
+//! - Regex redactor: Replaces emails, credit card numbers, and API secrets with
+//!   `[REDACTED_EMAIL]`, `[REDACTED_CARD]`, and `[REDACTED_SECRET]`.
+//!
+//! Why it matters: Stops prompt-injection attacks at the front door and ensures
+//! private user data is never cached or forwarded to external AI providers.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 

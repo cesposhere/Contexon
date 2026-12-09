@@ -1,9 +1,11 @@
-//! Configuration schema, YAML loading, and startup validation for Contexon.
+//! config.rs -- The Rulebook Reader (Configuration Loader)
 //!
-//! Every tunable parameter (server binding, ONNX threads, batching window,
-//! firewall patterns, semantic cache thresholds, three-tier routing, token
-//! budgets, and upstream resilience) is loaded once at startup and validated
-//! fail-fast before any network listener starts.
+//! What it does: Reads `config.yaml` when the server boots up and validates that
+//! every parameter (port, timeouts, model paths, similarity thresholds, budgets,
+//! and resilience limits) is valid.
+//!
+//! Why it matters: Lets you tune how Contexon behaves without editing or
+//! recompiling Rust code, and stops the server fail-fast if a setting is broken.
 
 use std::fs;
 use std::path::Path;

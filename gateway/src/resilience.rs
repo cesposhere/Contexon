@@ -1,11 +1,16 @@
-//! Tier 3 upstream resilience: lock-free atomic circuit breaker and hedged failover.
+//! resilience.rs -- The Cloud Bodyguard (Hedged Failover & Circuit Breaker)
 //!
-//! Wraps OpenAI-compatible HTTP calls with two protections:
-//! 1. `CircuitBreaker`: transitions atomically across `CLOSED -> OPEN -> HALF_OPEN`
-//!    so unhealthy upstreams fail fast with `503 Service Unavailable`.
-//! 2. `HedgedUpstream`: starts the primary request, waits up to `hedge_delay_ms`,
-//!    and if primary has not responded yet, races a fallback request concurrently
-//!    via `tokio::select!`, cancelling whichever branch loses.
+//! What it does: Protects calls to external cloud AIs (like Groq or Gemini) in
+//! two ways:
+//! - Hedged Failover: If the primary cloud AI lags past `hedge_delay_ms`
+//!   (120 ms), it races a backup cloud AI using `tokio::select!` and picks
+//!   whichever finishes first, cancelling the slower request.
+//! - Circuit Breaker: If upstream calls fail 3 times in a row, it flips a
+//!   lock-free safety switch Open for 5 seconds and rejects requests
+//!   immediately (`HTTP 503`) instead of letting callers hang.
+//!
+//! Why it matters: Keeps the gateway fast and available even when external AI
+//! providers degrade, stall, or go down.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};

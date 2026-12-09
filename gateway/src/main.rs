@@ -1,8 +1,24 @@
-//! Contexon gateway binary entrypoint, HTTP router, and Prometheus `/metrics`.
+//! main.rs -- The Front Door & Wiring Hub
 //!
-//! Wires together startup configuration, the local ONNX micro-batcher,
-//! singleflight coalescer, edge firewall, semantic cache, per-tenant token
-//! bucket limiter, three-tier router, and Axum HTTP/SSE endpoints.
+//! What it does: Starts the Axum web server on the configured host/port
+//! (default 8080), wires all 10 specialized modules together, exposes HTTP/SSE
+//! routes (`/v1/infer`, `/v1/infer/stream`, `/metrics`, `/health`), and maps
+//! internal Rust errors into standard HTTP codes (`403`, `429`, `502`, `503`).
+//!
+//! Why it matters: Every other file is a specialized station; `main.rs` is the
+//! entry point that initializes them and routes live traffic through them.
+//!
+//! How one request travels through these files:
+//!   main.rs (receives request)
+//!     -> budget.rs (checks if tenant has enough credits)
+//!     -> firewall.rs (blocks prompt injections & scrubs PII/secrets)
+//!     -> router.rs (orchestrates the 3 tiers)
+//!          |-- Tier 1A: cache.rs (checks exact string match)
+//!          |-- coalesce.rs -> batcher.rs -> inference.rs (384-d meaning vector)
+//!          |-- Tier 1B: cache.rs (checks semantic similarity match)
+//!          |-- Tier 2:  router.rs (checks local FAQ prototype match)
+//!          +-- Tier 3:  resilience.rs (calls cloud AI with hedge & breaker)
+//!     -> main.rs (sends JSON or SSE reply back to client)
 
 mod batcher;
 mod budget;

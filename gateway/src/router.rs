@@ -1,10 +1,13 @@
-//! Three-tier cost-aware request router.
+//! router.rs -- The Decision Maker (3-Tier Cost-Aware Router)
 //!
-//! Dispatches sanitized prompts through progressively more expensive tiers:
-//! - Tier 1A: Exact cache hit (`DashMap` O(1) lookup, 0 ONNX compute).
-//! - Tier 1B: Semantic cache hit (singleflight + batched ONNX embedding, cosine match).
-//! - Tier 2: Local ONNX intent match against pre-embedded FAQ prototypes.
-//! - Tier 3: External LLM upstream call via `HedgedUpstream` + `CircuitBreaker`.
+//! What it does: Chooses the cheapest, fastest way to answer a sanitized prompt:
+//! - Tier 1A: Exact cache hit in `cache.rs` ($0, 0 ONNX compute).
+//! - Tier 1B: Semantic cache hit in `cache.rs` after coalesced ONNX embedding ($0).
+//! - Tier 2: Local ONNX intent match against `config.yaml` prototypes ($0).
+//! - Tier 3: Escalates to an external cloud LLM via `resilience.rs` only on misses.
+//!
+//! Why it matters: Cuts cloud AI API bills and tail latency by resolving
+//! repeated, rephrased, and FAQ traffic locally.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
