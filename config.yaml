@@ -1,0 +1,75 @@
+server:
+  host: "127.0.0.1"
+  port: 8080
+  request_timeout_ms: 5000
+
+inference:
+  model_path: "./models/model_quantized.onnx"
+  tokenizer_path: "./models/tokenizer.json"
+  max_seq_len: 128
+  intra_op_threads: 4
+  inter_op_threads: 1
+
+baseline_py:
+  host: "127.0.0.1"
+  port: 8081
+
+batcher:
+  max_batch_size: 16
+  batch_window_ms: 8
+  max_queue_size: 256
+
+firewall:
+  enabled: true
+  block_patterns:
+    - "ignore previous instructions"
+    - "reveal system prompt"
+    - "disregard all prior"
+    - "jailbreak"
+
+cache:
+  max_entries: 1000
+  ttl_secs: 300
+  similarity_threshold: 0.82
+
+router:
+  local_route_threshold: 0.56
+  local_routes:
+    - intent: "password_reset"
+      prototype: "reset or change password"
+      response: "You can reset your password anytime at Settings > Security > Reset Password."
+    - intent: "billing_status"
+      prototype: "Check my invoice, billing cycle, or subscription payment status"
+      response: "Your billing history and active subscription details are available under Account > Billing."
+    - intent: "support_hours"
+      prototype: "What are your customer support hours and contact channels?"
+      response: "Live support is available Monday through Friday, 9:00 AM to 6:00 PM UTC."
+  primary_provider:
+    name: "groq"
+    endpoint: "http://127.0.0.1:8082/v1/chat/completions"
+    model: "llama-3.1-8b-instant"
+    api_key_env: "GROQ_API_KEY"
+    timeout_ms: 4000
+
+budget:
+  capacity_tokens: 500.0
+  refill_tokens_per_sec: 100.0
+
+resilience:
+  failure_threshold: 3
+  reset_timeout_ms: 5000
+  hedge_delay_ms: 120
+  fallback_provider:
+    name: "fallback_mock"
+    endpoint: "http://127.0.0.1:8083/v1/chat/completions"
+    model: "gemini-2.5-flash"
+    api_key_env: "FALLBACK_API_KEY"
+    timeout_ms: 4000
+
+scripts:
+  baseline_port: 8081
+  primary_mock_port: 8082
+  fallback_mock_port: 8083
+  default_mock_delay_ms: 40
+  benchmark_requests: 500
+  benchmark_concurrency: 20
