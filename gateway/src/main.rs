@@ -34,6 +34,7 @@ mod stream;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use axum::response::Html;
 use axum::extract::State;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -215,6 +216,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/metrics", get(metrics))
         .route("/v1/infer", post(infer))
         .route("/v1/infer/stream", post(stream::infer_stream))
+        .route("/", get(|| async { Html(include_str!("../static/index.html")) }))
         .with_state(state);
 
     let addr = format!("{}:{}", cfg.server.host, cfg.server.port);

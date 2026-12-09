@@ -101,8 +101,10 @@ contexon/
 ├── BUILD_REVIEW.md             # Architecture deep dive, debugging log & interview Q&A
 ├── gateway/
 │   ├── Cargo.toml              # Rust dependencies & release profile
+│   ├── static/
+│   │   └── index.html          # Embedded Control Plane Dashboard (served at GET /)
 │   └── src/
-│       ├── main.rs             # Axum router, AppState, /v1/infer, /metrics, /health
+│       ├── main.rs             # Axum router, AppState, GET /, /v1/infer, /metrics, /health
 │       ├── config.rs           # Strongly-typed YAML config loader & startup validation
 │       ├── inference.rs        # Lock-free batched ONNX Runtime engine + mean pooling
 │       ├── batcher.rs          # Bounded mpsc micro-batcher + 429 queue backpressure
@@ -116,6 +118,8 @@ contexon/
 ├── baseline_py/                # Python FastAPI + ONNX baseline for A/B benchmarking
 └── scripts/
     ├── config.py               # Path-independent YAML loader for Python scripts
+    ├── download_model.py       # Quantized all-MiniLM-L6-v2 downloader driven by config.yaml
+    ├── fetch_model.sh          # curl-based Hugging Face model & tokenizer downloader
     ├── mock_llm.py             # Chaos-injectable OpenAI-compatible mock upstream
     └── verify_all.sh           # End-to-end functional, chaos, SSE & benchmark harness
 ```
@@ -128,7 +132,7 @@ contexon/
 * Rust toolchain (`cargo`, `rustc` 1.78+)
 * Python 3.10+ with `fastapi`, `uvicorn`, `pyyaml` (inside `baseline_py/.venv`)
 * `oha` HTTP load generator (`cargo install oha`)
-* `all-MiniLM-L6-v2` ONNX model and `tokenizer.json` placed at `models/all-MiniLM-L6-v2/`
+* `all-MiniLM-L6-v2` ONNX model and `tokenizer.json` (run `./scripts/fetch_model.sh` or `python3 scripts/download_model.py`)
 
 ### 2. Run the Automated End-to-End & Chaos Suite
 ```bash
@@ -149,6 +153,9 @@ export FALLBACK_API_KEY="mock-fallback-key"
 cargo run --release --manifest-path gateway/Cargo.toml
 ```
 
+### 4. Interactive Control Plane Dashboard
+With the gateway running, open `http://127.0.0.1:8080` in your browser to use the embedded Control Plane UI (`gateway/static/index.html`, compiled directly into the Rust binary via `include_str!`). From the dashboard you can run one-click presets (prompt injection, PII redaction, semantic cache, Tier 2 local route, Tier 3 hedged failover), abort an active SSE stream mid-flight to observe `contexon_stream_cancelled_total`, trigger a burst rate-limit flood (`HTTP 429`), and monitor live `/metrics` counters.
+
 ---
 
 ## API & CLI Usage Examples
@@ -156,7 +163,7 @@ cargo run --release --manifest-path gateway/Cargo.toml
 ### Standard Inference (`POST /v1/infer`)
 ```bash
 # Tier 2 Local ONNX Route + PII Redaction ($0 external call)
-curl -s -X POST [http://127.0.0.1:8080/v1/infer](http://127.0.0.1:8080/v1/infer) \
+curl -s -X POST http://127.0.0.1:8080/v1/infer \
   -H "Content-Type: application/json" \
   -H "X-API-Key: tenant-alpha" \
   -d '{"text": "Reset password for parthiv@example.com"}'
@@ -174,14 +181,14 @@ curl -s -X POST [http://127.0.0.1:8080/v1/infer](http://127.0.0.1:8080/v1/infer)
 
 ### SSE Streaming with Disconnect Cancellation (`POST /v1/infer/stream`)
 ```bash
-curl -N -X POST [http://127.0.0.1:8080/v1/infer/stream](http://127.0.0.1:8080/v1/infer/stream) \
+curl -N -X POST http://127.0.0.1:8080/v1/infer/stream \
   -H "Content-Type: application/json" \
   -d '{"text": "Explain why a Rust Mutex bottlenecks ONNX Runtime under concurrency."}'
 ```
 
 ### Prometheus Telemetry (`GET /metrics`)
 ```bash
-curl -s [http://127.0.0.1:8080/metrics](http://127.0.0.1:8080/metrics)
+curl -s http://127.0.0.1:8080/metrics
 ```
 Exposes counters for `contexon_requests_total`, `contexon_coalesced_total`, `contexon_firewall_blocked_total`, `contexon_firewall_redacted_total`, `contexon_cache_exact_hits_total`, `contexon_cache_semantic_hits_total`, `contexon_tier_cache_total`, `contexon_tier_local_total`, `contexon_tier_external_total`, `contexon_budget_rejected_total`, `contexon_circuit_trips_total`, `contexon_hedged_fallback_wins_total`, and `contexon_stream_cancelled_total`.
 
@@ -191,4 +198,4 @@ Exposes counters for `contexon_requests_total`, `contexon_coalesced_total`, `con
 
 * **Secrets via Environment Variables:** `config.yaml` specifies `api_key_env` (`GROQ_API_KEY`, `FALLBACK_API_KEY`) rather than raw credentials. Export them in the server shell before launching `contexon-gateway`.
 * **Swapping to Cloud LLMs:** To route Tier 3 to live Groq or Gemini endpoints, update `router.primary_provider.endpoint` to `https://api.groq.com/openai/v1/chat/completions` or `https://generativelanguage.googleapis.com/v1beta/openai/chat/completions` and set the corresponding API key.
-* **Similarity Threshold Calibration:** Because `EdgeFirewall` replaces sensitive values with `[REDACTED_*]` tokens before embedding, `cache.similarity_threshold` is calibrated to `0.82` and `router.local_route_threshold` to `0.56` to account for subword vector tilt on `all-MiniLM-L6-v2`.# Contexon
+* **Similarity Threshold Calibration:** Because `EdgeFirewall` replaces sensitive values with `[REDACTED_*]` tokens before embedding, `cache.similarity_threshold` is calibrated to `0.82` and `router.local_route_threshold` to `0.56` to account for subword vector tilt on `all-MiniLM-L6-v2`.

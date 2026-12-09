@@ -1,5 +1,5 @@
 # Rust build artifacts (1-3 GB)
-/target/
+target/
 gateway/target/
 **/*.rs.bk
 
@@ -8,8 +8,6 @@ gateway/target/
 baseline_py/.venv/
 __pycache__/
 *.py[cod]
-.vscode
-
 
 # ONNX model binaries (keep repo lightweight; use scripts/fetch_model.sh)
 models/
@@ -21,8 +19,8 @@ models/
 *.key
 
 # OS / editor / temporary logs
+.vscode/
 .DS_Store
 *.log
 nohup.out
-EOF
 BUILD_REVEIW.md
