@@ -1,3 +1,9 @@
+//! Contexon gateway binary entrypoint, HTTP router, and Prometheus `/metrics`.
+//!
+//! Wires together startup configuration, the local ONNX micro-batcher,
+//! singleflight coalescer, edge firewall, semantic cache, per-tenant token
+//! bucket limiter, three-tier router, and Axum HTTP/SSE endpoints.
+
 mod batcher;
 mod budget;
 mod cache;
@@ -28,6 +34,7 @@ use crate::inference::InferenceEngine;
 use crate::resilience::ResilienceError;
 use crate::router::{RouteOutcome, RouterError, ThreeTierRouter};
 
+/// Shared, cheaply cloneable application state injected into Axum handlers.
 #[derive(Clone)]
 pub(crate) struct AppState {
     pub(crate) router: Arc<ThreeTierRouter>,
@@ -37,15 +44,18 @@ pub(crate) struct AppState {
     pub(crate) stream_cancelled_total: Arc<AtomicU64>,
 }
 
+/// JSON request payload expected by `POST /v1/infer` and `POST /v1/infer/stream`.
 #[derive(Deserialize)]
 pub(crate) struct InferRequest {
     pub(crate) text: String,
 }
 
+/// Liveness probe returning `200 OK` JSON `{"status": "ok"}`.
 async fn health() -> Json<serde_json::Value> {
     Json(serde_json::json!({ "status": "ok" }))
 }
 
+/// Exposes gateway, firewall, cache, router, resilience, and SSE metrics in Prometheus text format.
 async fn metrics(State(state): State<AppState>) -> String {
     let req_count = state.request_count.load(Ordering::Relaxed);
     let coalesced_count = state.router.coalescer().coalesced_count();
@@ -77,6 +87,11 @@ async fn metrics(State(state): State<AppState>) -> String {
     )
 }
 
+/// Shared edge preflight pipeline executed by both `/v1/infer` and `/v1/infer/stream`.
+///
+/// 1. Increments `contexon_requests_total`.
+/// 2. Extracts tenant ID from `X-API-Key` (falling back to `"anonymous"`) and checks token budget.
+/// 3. Runs `EdgeFirewall::inspect` to block prompt injections (403) and redact PII/secrets.
 pub(crate) fn preflight_check(
     state: &AppState,
     headers: &HeaderMap,
@@ -113,6 +128,7 @@ pub(crate) fn preflight_check(
     }
 }
 
+/// Handles standard JSON inference requests (`POST /v1/infer`).
 async fn infer(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -120,6 +136,7 @@ async fn infer(
 ) -> Result<Json<RouteOutcome>, Response> {
     let (sanitized, pii_redacted) = preflight_check(&state, &headers, &payload.text)?;
 
+    // Route through Tiers 1-3 and map domain errors to appropriate HTTP status codes.
     match state.router.route(sanitized, pii_redacted).await {
         Ok(outcome) => Ok(Json(outcome)),
         Err(err) => {
@@ -144,6 +161,8 @@ async fn infer(
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Load YAML configuration (supporting optional `CONTEXON_CONFIG` path override
+    // and `CONTEXON_BUDGET_CAPACITY_TOKENS` override for benchmark runs).
     let cfg_path = std::env::var("CONTEXON_CONFIG").unwrap_or_else(|_| "./config.yaml".to_string());
     let mut cfg = config::load_config(&cfg_path)?;
     if let Ok(cap) = std::env::var("CONTEXON_BUDGET_CAPACITY_TOKENS") {
@@ -153,6 +172,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
+
+    // Construct the vertical inference pipeline bottom-up:
+    // ONNX Engine -> Micro-Batcher -> Singleflight Coalescer -> Cache/Firewall/Budget -> Router.
     let engine = InferenceEngine::new(&cfg.inference)?;
     let batcher = DynamicBatcher::new(engine, cfg.batcher.clone());
     let coalescer = Coalescer::new(batcher);
@@ -171,6 +193,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         stream_cancelled_total: Arc::new(AtomicU64::new(0)),
     };
 
+    // Mount HTTP/SSE routes onto the shared `AppState` router.
     let app = Router::new()
         .route("/health", get(health))
         .route("/metrics", get(metrics))

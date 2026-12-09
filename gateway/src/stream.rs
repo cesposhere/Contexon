@@ -1,3 +1,10 @@
+//! Server-Sent Events (SSE) streaming endpoint with RAII disconnect cancellation.
+//!
+//! Exposes `POST /v1/infer/stream`. Because Axum polls the response `Stream`
+//! only while the client TCP socket remains open, an early client disconnect
+//! drops the `unfold` future, immediately cancelling any awaited upstream HTTP
+//! request and triggering `StreamCancelGuard::drop` to record the cancellation.
+
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -13,6 +20,10 @@ use futures_util::stream::{self, Stream};
 use crate::router::ThreeTierRouter;
 use crate::{preflight_check, AppState, InferRequest};
 
+/// RAII guard stored inside the SSE stream state machine.
+///
+/// If the stream is dropped before the final `"done": true` event sets
+/// `completed = true`, `Drop` increments `contexon_stream_cancelled_total`.
 struct StreamCancelGuard {
     completed: bool,
     cancelled_total: Arc<AtomicU64>,
@@ -26,26 +37,33 @@ impl Drop for StreamCancelGuard {
     }
 }
 
+/// Explicit state machine driven by `futures_util::stream::unfold`.
 enum StreamPhase {
+    /// Initial state before routing resolves the response.
     Pending {
         router: Arc<ThreeTierRouter>,
         sanitized: String,
         pii_redacted: bool,
     },
+    /// Emits whitespace-delimited token chunks one SSE event at a time.
     Streaming {
         chunks: Vec<String>,
         idx: usize,
         tier: &'static str,
         provider: Option<String>,
     },
+    /// Terminal state causing `unfold` to yield `None` and close the SSE stream.
     Done,
 }
 
+/// Handles `POST /v1/infer/stream`, validating budget/firewall before opening SSE.
 pub(crate) async fn infer_stream(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(payload): Json<InferRequest>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, Response> {
+    // Enforce token bucket (429) and edge firewall (403) before upgrading to SSE
+    // so rejected requests return standard HTTP error status codes and headers.
     let (sanitized, pii_redacted) = preflight_check(&state, &headers, &payload.text)?;
 
     let guard = StreamCancelGuard {
@@ -59,6 +77,9 @@ pub(crate) async fn infer_stream(
         pii_redacted,
     };
 
+    // Drive routing and chunked token emission lazily inside `unfold`.
+    // If the client disconnects at any `.await` point, Axum drops this stream future,
+    // aborting `router.route(...)` / `sleep(...)` and firing `StreamCancelGuard::drop`.
     let sse_stream = stream::unfold((initial_phase, guard), |(phase, mut guard)| async move {
         match phase {
             StreamPhase::Pending {
@@ -73,6 +94,7 @@ pub(crate) async fn infer_stream(
                         .map(str::to_owned)
                         .collect();
                     if chunks.is_empty() {
+                        // Empty response: mark stream complete and emit terminal frame.
                         guard.completed = true;
                         let data = serde_json::json!({
                             "delta": "",
@@ -85,6 +107,8 @@ pub(crate) async fn infer_stream(
                             (StreamPhase::Done, guard),
                         ))
                     } else {
+                        // Brief pacing delay per chunk makes mid-stream disconnects observable
+                        // and emits the first token delta before transitioning to `Streaming`.
                         tokio::time::sleep(Duration::from_millis(15)).await;
                         let delta = format!("{} ", chunks[0]);
                         let data = serde_json::json!({
@@ -109,6 +133,8 @@ pub(crate) async fn infer_stream(
                     }
                 }
                 Err(err) => {
+                    // Routing/upstream error after stream opened: report error frame and mark
+                    // `completed = true` so upstream errors are not miscounted as disconnects.
                     guard.completed = true;
                     let data = serde_json::json!({
                         "error": err.to_string(),
@@ -128,6 +154,7 @@ pub(crate) async fn infer_stream(
                 provider,
             } => {
                 if idx < chunks.len() {
+                    // Emit remaining token deltas sequentially with 15 ms pacing.
                     tokio::time::sleep(Duration::from_millis(15)).await;
                     let delta = format!("{} ", chunks[idx]);
                     let data = serde_json::json!({
@@ -150,6 +177,7 @@ pub(crate) async fn infer_stream(
                         ),
                     ))
                 } else {
+                    // All chunks emitted; mark guard complete before sending final `done: true`.
                     guard.completed = true;
                     let data = serde_json::json!({
                         "delta": "",

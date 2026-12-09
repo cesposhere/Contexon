@@ -1,3 +1,12 @@
+//! Tier 3 upstream resilience: lock-free atomic circuit breaker and hedged failover.
+//!
+//! Wraps OpenAI-compatible HTTP calls with two protections:
+//! 1. `CircuitBreaker`: transitions atomically across `CLOSED -> OPEN -> HALF_OPEN`
+//!    so unhealthy upstreams fail fast with `503 Service Unavailable`.
+//! 2. `HedgedUpstream`: starts the primary request, waits up to `hedge_delay_ms`,
+//!    and if primary has not responded yet, races a fallback request concurrently
+//!    via `tokio::select!`, cancelling whichever branch loses.
+
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -7,6 +16,7 @@ use thiserror::Error;
 
 use crate::config::{ProviderConfig, ResilienceConfig};
 
+/// Errors produced by the circuit breaker or upstream HTTP provider clients.
 #[derive(Debug, Error)]
 pub enum ResilienceError {
     #[error("upstream circuit breaker is open")]
@@ -25,6 +35,7 @@ const CLOSED: u8 = 0;
 const OPEN: u8 = 1;
 const HALF_OPEN: u8 = 2;
 
+/// Returns current Unix epoch time in milliseconds for lock-free timestamp comparisons.
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -32,6 +43,7 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+/// Lock-free 3-state circuit breaker (`CLOSED`, `OPEN`, `HALF_OPEN`) using atomics.
 pub struct CircuitBreaker {
     state: AtomicU8,
     consecutive_failures: AtomicU32,
@@ -42,6 +54,7 @@ pub struct CircuitBreaker {
 }
 
 impl CircuitBreaker {
+    /// Initializes the breaker in `CLOSED` state with zero failures.
     pub fn new(failure_threshold: u32, reset_timeout_ms: u64) -> Self {
         Self {
             state: AtomicU8::new(CLOSED),
@@ -53,10 +66,13 @@ impl CircuitBreaker {
         }
     }
 
+    /// Checks whether an upstream call is permitted under the current breaker state.
     pub fn allow_request(&self) -> bool {
         match self.state.load(Ordering::Acquire) {
             CLOSED => true,
             OPEN => {
+                // Once `reset_timeout_ms` elapses, use CAS so only ONE concurrent request
+                // transitions `OPEN -> HALF_OPEN` and acts as the recovery probe.
                 let opened_at = self.opened_at_ms.load(Ordering::Acquire);
                 if now_ms().saturating_sub(opened_at) >= self.reset_timeout_ms {
                     self.state
@@ -66,19 +82,24 @@ impl CircuitBreaker {
                     false
                 }
             }
+            // Reject additional requests while a `HALF_OPEN` probe is already in flight.
             _ => false,
         }
     }
 
+    /// Resets the failure counter and closes the circuit after any successful upstream call.
     pub fn record_success(&self) {
         self.consecutive_failures.store(0, Ordering::Release);
         self.state.store(CLOSED, Ordering::Release);
     }
 
+    /// Increments failures and opens the circuit when threshold is hit or a probe fails.
     pub fn record_failure(&self) {
         let failures = self.consecutive_failures.fetch_add(1, Ordering::AcqRel) + 1;
         let current = self.state.load(Ordering::Acquire);
         if current == HALF_OPEN || failures >= self.failure_threshold {
+            // Store `opened_at_ms` before publishing `OPEN` so readers observing `OPEN`
+            // immediately see the updated cooldown timestamp.
             self.opened_at_ms.store(now_ms(), Ordering::Release);
             let prev = self.state.swap(OPEN, Ordering::AcqRel);
             if prev != OPEN {
@@ -88,6 +109,7 @@ impl CircuitBreaker {
     }
 }
 
+/// Minimal OpenAI-compatible `/v1/chat/completions` request payload.
 #[derive(Serialize)]
 struct ChatRequest<'a> {
     model: &'a str,
@@ -100,6 +122,7 @@ struct ChatMessage<'a> {
     content: &'a str,
 }
 
+/// Minimal OpenAI-compatible response structs extracting `choices[0].message.content`.
 #[derive(Deserialize)]
 struct ChatResponse {
     choices: Vec<ChatChoice>,
@@ -115,6 +138,7 @@ struct ChatMessageOwned {
     content: String,
 }
 
+/// Async HTTP client for a single configured upstream LLM provider.
 struct ProviderClient {
     name: String,
     http: Client,
@@ -125,6 +149,7 @@ struct ProviderClient {
 }
 
 impl ProviderClient {
+    /// Builds a pooled `reqwest::Client` with timeout and reads the API key env var once.
     fn new(cfg: &ProviderConfig) -> Result<Self, ResilienceError> {
         let http = Client::builder()
             .timeout(Duration::from_millis(cfg.timeout_ms))
@@ -143,6 +168,7 @@ impl ProviderClient {
         })
     }
 
+    /// Sends a single chat-completion POST request and parses the first choice text.
     async fn call(&self, prompt: &str) -> Result<String, ResilienceError> {
         let key = self
             .api_key
@@ -181,6 +207,7 @@ impl ProviderClient {
     }
 }
 
+/// Orchestrates primary/fallback hedged racing guarded by a `CircuitBreaker`.
 pub struct HedgedUpstream {
     primary: ProviderClient,
     fallback: Option<ProviderClient>,
@@ -190,6 +217,7 @@ pub struct HedgedUpstream {
 }
 
 impl HedgedUpstream {
+    /// Initializes primary and optional fallback clients plus the circuit breaker.
     pub fn new(
         primary_cfg: &ProviderConfig,
         resilience_cfg: &ResilienceConfig,
@@ -213,15 +241,22 @@ impl HedgedUpstream {
         })
     }
 
+    /// Executes an upstream prompt with circuit breaking and hedged fallback racing.
+    ///
+    /// Returns `(response_text, winning_provider_name)`.
     pub async fn execute(&self, prompt: &str) -> Result<(String, String), ResilienceError> {
+        // Fail fast with `CircuitOpen` if the breaker is open or a half-open probe is active.
         if !self.cb.allow_request() {
             return Err(ResilienceError::CircuitOpen);
         }
 
+        // Pin the primary future so it can be polled across two sequential `tokio::select!` blocks
+        // without restarting the underlying HTTP request if the hedge timer fires.
         let primary_fut = self.primary.call(prompt);
         tokio::pin!(primary_fut);
 
         tokio::select! {
+            // Case 1: Primary responds (or errors) before `hedge_delay` elapses.
             res = &mut primary_fut => {
                 match res {
                     Ok(text) => {
@@ -229,6 +264,7 @@ impl HedgedUpstream {
                         Ok((text, self.primary.name.clone()))
                     }
                     Err(e) => {
+                        // Primary failed quickly; try fallback sequentially if configured.
                         if let Some(fb) = &self.fallback {
                             match fb.call(prompt).await {
                                 Ok(text) => {
@@ -248,11 +284,14 @@ impl HedgedUpstream {
                     }
                 }
             }
+            // Case 2: Primary exceeded `hedge_delay`; launch fallback and race both futures.
             _ = tokio::time::sleep(self.hedge_delay) => {
                 if let Some(fb) = &self.fallback {
                     let fb_fut = fb.call(prompt);
                     tokio::pin!(fb_fut);
 
+                    // Race `&mut primary_fut` vs `&mut fb_fut`. Whichever returns `Ok` first wins
+                    // and drops the slower future, cancelling its socket I/O immediately.
                     tokio::select! {
                         res = &mut primary_fut => {
                             match res {
@@ -260,6 +299,7 @@ impl HedgedUpstream {
                                     self.cb.record_success();
                                     Ok((text, self.primary.name.clone()))
                                 }
+                                // Primary errored; wait for the already in-flight fallback future.
                                 Err(_) => match fb_fut.await {
                                     Ok(text) => {
                                         self.cb.record_success();
@@ -280,6 +320,7 @@ impl HedgedUpstream {
                                     self.hedged_wins_total.fetch_add(1, Ordering::Relaxed);
                                     Ok((text, fb.name.clone()))
                                 }
+                                // Fallback errored; fall back to awaiting the in-flight primary future.
                                 Err(_) => match primary_fut.await {
                                     Ok(text) => {
                                         self.cb.record_success();
@@ -294,6 +335,7 @@ impl HedgedUpstream {
                         }
                     }
                 } else {
+                    // No fallback configured; continue awaiting the pinned primary future.
                     match primary_fut.await {
                         Ok(text) => {
                             self.cb.record_success();
@@ -309,10 +351,12 @@ impl HedgedUpstream {
         }
     }
 
+    /// Returns how many times the circuit breaker has transitioned into `OPEN`.
     pub fn circuit_trips_total(&self) -> u64 {
         self.cb.trips_total.load(Ordering::Relaxed)
     }
 
+    /// Returns total requests fulfilled by the fallback provider after hedging or primary failure.
     pub fn hedged_wins_total(&self) -> u64 {
         self.hedged_wins_total.load(Ordering::Relaxed)
     }

@@ -1,3 +1,11 @@
+//! Dynamic micro-batcher for concurrent ONNX embedding requests.
+//!
+//! Incoming embedding requests enter a bounded MPSC queue. A background Tokio
+//! coordinator task pulls the first item, waits up to `batch_window_ms` (or
+//! until `max_batch_size` is reached) to coalesce concurrent arrivals into a
+//! single rectangular batch, runs `InferenceEngine::embed_batch` on a blocking
+//! OS thread, and fans results back out over per-request `oneshot` channels.
+
 use std::time::Duration;
 
 use thiserror::Error;
@@ -8,6 +16,10 @@ use tokio::time::{sleep_until, Instant};
 use crate::config::BatcherConfig;
 use crate::inference::InferenceEngine;
 
+/// Errors surfaced by the micro-batcher queue or underlying ONNX inference.
+///
+/// Derives `Clone` so `Coalescer` can broadcast `Result<Vec<f32>, BatchError>`
+/// across multiple waiting subscriber tasks.
 #[derive(Debug, Clone, Error)]
 pub enum BatchError {
     #[error("batch queue is full")]
@@ -20,22 +32,27 @@ pub enum BatchError {
     Inference(String),
 }
 
+/// Single queued work unit pairing input text with its caller's reply channel.
 struct BatchItem {
     text: String,
     resp_tx: oneshot::Sender<Result<Vec<f32>, BatchError>>,
 }
 
+/// Thread-safe handle for submitting texts to the background micro-batch worker.
 #[derive(Clone)]
 pub struct DynamicBatcher {
     tx: mpsc::Sender<BatchItem>,
 }
 
 impl DynamicBatcher {
+    /// Spawns the background micro-batch collector and blocking inference loop.
     pub fn new(mut engine: InferenceEngine, cfg: BatcherConfig) -> Self {
+        // Bounded MPSC channel provides non-blocking backpressure when `max_queue_size` is reached.
         let (tx, mut rx) = mpsc::channel::<BatchItem>(cfg.max_queue_size);
 
         tokio::spawn(async move {
             loop {
+                // Sleep cleanly with zero CPU usage until at least one request arrives.
                 let Some(first) = rx.recv().await else {
                     break;
                 };
@@ -43,6 +60,8 @@ impl DynamicBatcher {
                 let mut batch = Vec::with_capacity(cfg.max_batch_size);
                 batch.push(first);
 
+                // Open a bounded collection window starting from the arrival of the first item.
+                // Pinning the sleep future outside the loop avoids re-registering timers per item.
                 let deadline = Instant::now() + Duration::from_millis(cfg.batch_window_ms);
                 let sleep = sleep_until(deadline);
                 tokio::pin!(sleep);
@@ -56,6 +75,7 @@ impl DynamicBatcher {
                             }
                         }
                         _ = &mut sleep => {
+                            // Window expired; dispatch whatever items were collected so far.
                             break;
                         }
                     }
@@ -63,6 +83,8 @@ impl DynamicBatcher {
 
                 let texts: Vec<String> = batch.iter().map(|i| i.text.clone()).collect();
 
+                // Move ownership of `engine` into Tokio's blocking threadpool so CPU-bound ONNX
+                // execution never stalls async reactor worker threads, then reclaim `engine`.
                 let (returned_engine, res) = tokio::task::spawn_blocking(move || {
                     let r = engine.embed_batch(&texts);
                     (engine, r)
@@ -71,6 +93,8 @@ impl DynamicBatcher {
                 .expect("inference worker panicked");
                 engine = returned_engine;
 
+                // Fan out each item's embedding (or shared error message) via its `oneshot` sender.
+                // Ignore send errors if a client already disconnected and dropped its receiver.
                 match res {
                     Ok(vecs) => {
                         for (item, vec) in batch.into_iter().zip(vecs) {
@@ -90,12 +114,16 @@ impl DynamicBatcher {
         Self { tx }
     }
 
+    /// Enqueues `text` for batched embedding inference without blocking if the queue is full.
     pub async fn infer(&self, text: String) -> Result<Vec<f32>, BatchError> {
         if text.trim().is_empty() {
             return Err(BatchError::EmptyInput);
         }
 
         let (resp_tx, resp_rx) = oneshot::channel();
+
+        // Use `try_send` instead of `send().await` so saturated queues fail fast with
+        // `QueueFull` (HTTP 429) rather than piling up unbounded suspended Tokio tasks.
         self.tx
             .try_send(BatchItem { text, resp_tx })
             .map_err(|err| match err {

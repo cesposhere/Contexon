@@ -70,6 +70,11 @@ GATEWAY_PID=$!
 PIDS+=("$GATEWAY_PID")
 
 for _ in $(seq 1 50); do
+    if ! kill -0 "$GATEWAY_PID" 2>/dev/null; then
+        echo "Gateway exited unexpectedly (port ${GATEWAY_PORT} may already be in use):"
+        cat /tmp/contexon_gateway.log
+        exit 1
+    fi
     if curl -sf "${GATEWAY_URL}/health" >/dev/null; then
         break
     fi
@@ -207,6 +212,11 @@ GATEWAY_PID=$!
 PIDS+=("$GATEWAY_PID")
 
 for _ in $(seq 1 50); do
+    if ! kill -0 "$GATEWAY_PID" 2>/dev/null; then
+        echo "Gateway exited unexpectedly (port ${GATEWAY_PORT} may already be in use):"
+        cat /tmp/contexon_gateway_bench.log
+        exit 1
+    fi
     if curl -sf "${GATEWAY_URL}/health" >/dev/null; then
         break
     fi

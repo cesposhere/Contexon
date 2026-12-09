@@ -1,9 +1,17 @@
+//! Configuration schema, YAML loading, and startup validation for Contexon.
+//!
+//! Every tunable parameter (server binding, ONNX threads, batching window,
+//! firewall patterns, semantic cache thresholds, three-tier routing, token
+//! budgets, and upstream resilience) is loaded once at startup and validated
+//! fail-fast before any network listener starts.
+
 use std::fs;
 use std::path::Path;
 
 use serde::Deserialize;
 use thiserror::Error;
 
+/// Top-level configuration deserialized from `config.yaml`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct AppConfig {
     pub server: ServerConfig,
@@ -17,6 +25,7 @@ pub struct AppConfig {
     pub resilience: ResilienceConfig,
 }
 
+/// HTTP server bind address and request timeout settings.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ServerConfig {
     pub host: String,
@@ -24,6 +33,7 @@ pub struct ServerConfig {
     pub request_timeout_ms: u64,
 }
 
+/// Local ONNX embedding model paths, sequence length limit, and CPU thread pools.
 #[derive(Debug, Clone, Deserialize)]
 pub struct InferenceConfig {
     pub model_path: String,
@@ -33,12 +43,14 @@ pub struct InferenceConfig {
     pub inter_op_threads: usize,
 }
 
+/// Port/host metadata for the Python FastAPI baseline service (kept in sync with `config.yaml`).
 #[derive(Debug, Clone, Deserialize)]
 pub struct BaselinePyConfig {
     pub host: String,
     pub port: u16,
 }
 
+/// Dynamic micro-batcher bounds (batch size, collection window, and backpressure queue capacity).
 #[derive(Debug, Clone, Deserialize)]
 pub struct BatcherConfig {
     pub max_batch_size: usize,
@@ -46,12 +58,14 @@ pub struct BatcherConfig {
     pub max_queue_size: usize,
 }
 
+/// Edge firewall toggle and Aho-Corasick prompt-injection blocklist patterns.
 #[derive(Debug, Clone, Deserialize)]
 pub struct FirewallConfig {
     pub enabled: bool,
     pub block_patterns: Vec<String>,
 }
 
+/// Exact and semantic cache capacity, entry TTL, and cosine similarity cutoff.
 #[derive(Debug, Clone, Deserialize)]
 pub struct CacheConfig {
     pub max_entries: usize,
@@ -59,6 +73,7 @@ pub struct CacheConfig {
     pub similarity_threshold: f32,
 }
 
+/// Pre-configured Tier 2 FAQ/intent route resolved locally via ONNX embedding similarity.
 #[derive(Debug, Clone, Deserialize)]
 pub struct LocalRouteConfig {
     pub intent: String,
@@ -66,6 +81,7 @@ pub struct LocalRouteConfig {
     pub response: String,
 }
 
+/// OpenAI-compatible upstream LLM provider connection and timeout configuration.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ProviderConfig {
     pub name: String,
@@ -75,6 +91,7 @@ pub struct ProviderConfig {
     pub timeout_ms: u64,
 }
 
+/// Three-tier router settings: local intent threshold, prototype routes, and primary LLM provider.
 #[derive(Debug, Clone, Deserialize)]
 pub struct RouterConfig {
     pub local_route_threshold: f32,
@@ -82,12 +99,14 @@ pub struct RouterConfig {
     pub primary_provider: ProviderConfig,
 }
 
+/// Per-tenant token bucket rate-limiting parameters.
 #[derive(Debug, Clone, Deserialize)]
 pub struct BudgetConfig {
     pub capacity_tokens: f64,
     pub refill_tokens_per_sec: f64,
 }
 
+/// Circuit breaker and hedged failover parameters for Tier 3 upstream calls.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ResilienceConfig {
     pub failure_threshold: u32,
@@ -96,6 +115,7 @@ pub struct ResilienceConfig {
     pub fallback_provider: Option<ProviderConfig>,
 }
 
+/// Errors produced when reading, parsing, or validating `config.yaml`.
 #[derive(Debug, Error)]
 pub enum ConfigError {
     #[error("failed to read configuration file: {0}")]
@@ -106,10 +126,14 @@ pub enum ConfigError {
     Validation(String),
 }
 
+/// Reads `config.yaml` from `path`, deserializes into `AppConfig`, and enforces all invariants.
 pub fn load_config(path: &str) -> Result<AppConfig, ConfigError> {
+    // Read the YAML file as UTF-8 text and deserialize into strongly-typed structs.
+    // Unknown top-level keys (such as `scripts:`) are ignored by serde by default.
     let contents = fs::read_to_string(path)?;
     let cfg: AppConfig = serde_yaml::from_str(&contents)?;
 
+    // Validate network and timeout bounds.
     if cfg.server.port == 0 {
         return Err(ConfigError::Validation(
             "server.port must be greater than 0".to_string(),
@@ -122,6 +146,7 @@ pub fn load_config(path: &str) -> Result<AppConfig, ConfigError> {
         ));
     }
 
+    // Validate ONNX inference limits and verify model/tokenizer artifacts exist on disk.
     if cfg.inference.max_seq_len == 0 {
         return Err(ConfigError::Validation(
             "inference.max_seq_len must be greater than 0".to_string(),
@@ -149,6 +174,7 @@ pub fn load_config(path: &str) -> Result<AppConfig, ConfigError> {
         )));
     }
 
+    // Validate micro-batcher bounds so channels and timers never receive zero-sized values.
     if cfg.batcher.max_batch_size == 0
         || cfg.batcher.batch_window_ms == 0
         || cfg.batcher.max_queue_size == 0
@@ -159,6 +185,7 @@ pub fn load_config(path: &str) -> Result<AppConfig, ConfigError> {
         ));
     }
 
+    // Validate semantic cache capacity, TTL, and cosine similarity threshold in (0.0, 1.0].
     if cfg.cache.max_entries == 0 || cfg.cache.ttl_secs == 0 {
         return Err(ConfigError::Validation(
             "cache.max_entries and cache.ttl_secs must be greater than 0".to_string(),
@@ -171,6 +198,7 @@ pub fn load_config(path: &str) -> Result<AppConfig, ConfigError> {
         ));
     }
 
+    // Validate Tier 2 / Tier 3 router settings.
     if !(cfg.router.local_route_threshold > 0.0 && cfg.router.local_route_threshold <= 1.0) {
         return Err(ConfigError::Validation(
             "router.local_route_threshold must be in (0.0, 1.0]".to_string(),
@@ -189,6 +217,7 @@ pub fn load_config(path: &str) -> Result<AppConfig, ConfigError> {
         ));
     }
 
+    // Validate per-tenant token bucket limits so division by refill rate never produces NaN/Inf.
     if cfg.budget.capacity_tokens <= 0.0 || cfg.budget.refill_tokens_per_sec <= 0.0 {
         return Err(ConfigError::Validation(
             "budget.capacity_tokens and budget.refill_tokens_per_sec must be greater than 0.0"
@@ -196,6 +225,7 @@ pub fn load_config(path: &str) -> Result<AppConfig, ConfigError> {
         ));
     }
 
+    // Validate circuit breaker and hedged delay settings.
     if cfg.resilience.failure_threshold == 0
         || cfg.resilience.reset_timeout_ms == 0
         || cfg.resilience.hedge_delay_ms == 0
