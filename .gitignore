@@ -9,6 +9,7 @@ baseline_py/.venv/
 __pycache__/
 *.py[cod]
 
+
 # ONNX model binaries (keep repo lightweight; use scripts/fetch_model.sh)
 models/
 
@@ -23,3 +24,4 @@ models/
 *.log
 nohup.out
 EOF
+BUILD_REVEIW.md
