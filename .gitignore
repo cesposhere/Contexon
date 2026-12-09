@@ -8,6 +8,7 @@ gateway/target/
 baseline_py/.venv/
 __pycache__/
 *.py[cod]
+.vscode
 
 
 # ONNX model binaries (keep repo lightweight; use scripts/fetch_model.sh)
