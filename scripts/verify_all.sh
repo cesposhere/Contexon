@@ -1,4 +1,22 @@
 #!/usr/bin/env bash
+# scripts/verify_all.sh -- The One-Click Test Robot (E2E, Chaos & Benchmark Harness)
+#
+# What it is: An automated Bash suite that builds and validates the entire
+# Contexon stack in a single command (`./scripts/verify_all.sh`).
+#
+# What it does step by step:
+# 1. Compiles `contexon-gateway` in `--release` mode.
+# 2. Starts both mock upstreams (`8083` fast fallback, `8082` slow primary) and
+#    the Rust gateway (`8080`) in the background (ports read from `config.yaml`).
+# 3. Verifies every feature end-to-end: prompt-injection block (403), PII email
+#    redaction + Tier 2 `local_onnx`, Tier 1B `semantic_hit`, Tier 1A `exact_hit`,
+#    Tier 3 hedged failover (`fallback_mock` beating 300ms primary), SSE disconnect
+#    cancellation (`contexon_stream_cancelled_total`), and per-tenant 429 isolation.
+# 4. Runs `oha` load benchmarks (both default 500-token quota and 100% 200 OK
+#    cached/coalesced via `CONTEXON_BUDGET_CAPACITY_TOKENS=100000`) and measures RSS.
+# 5. Uses an EXIT `trap` so all background processes are cleanly terminated even
+#    when a test fails or the script is interrupted.
+
 set -euo pipefail
 
 export PATH="$HOME/.cargo/bin:$PATH"
